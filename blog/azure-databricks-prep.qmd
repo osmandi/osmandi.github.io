@@ -1,0 +1,226 @@
+---
+title: "Entorno Azure Databricks para certificación"
+description: "Creación de entorno de Azure Databricks económico para certificación Data Enginer Professional"
+date: "2026-12-02"
+date-modified: "2026-12-02"
+categories: [BigData]
+execute:
+  enabled: false
+draft: false
+---
+
+Hace poco obtuve mi certificación de Databricks Data Engineer Professional, he de confesar que estaba difícil ese examen pero sí se pudo.
+
+![](https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExdHZvM3N6YW1kZ25obWppYnZvNGozMzd4ZDVicjg3eDhxcTRjYnU1cCZlcD12MV9naWZzX3NlYXJjaCZjdD1n/t3sZxY5zS5B0z5zMIz/giphy.gif)
+
+Con la intención de poner en práctica ciertos features de Databricks y de gastar lo menos posible, me hice este script de Terraform y DAB que te explico los puntos más importantes de tal forma de que puedas modificarlo con facilidad.
+
+# Introducción
+
+En Databricks tenemos la opción de Databricks Free Edition, en el que podemos usarlo de forma gratuita un entorno de Databricks, pero hay funciones que no podemos poner en práctica y que aparecen en el examen como por ejemplo la creación de clusteres dedicados.
+
+::: {.callout-important title="Importante"}
+
+Esta configuración está ajustada para gastar lo menos posible, no se recomienda su uso en entornos empresariales ni en producción ni en desarrollo.
+:::
+
+El código completo lo encontrarás en [github.com/osmandi/databricks-prep](https://github.com/osmandi/databricks-prep)
+
+A continuación te comparto algunos comentarios de ese código con algunas modificaciones que te podría interesar realizar.
+
+# Pre-Requisitos
+
+- Tener suscripción activa en Azure. En Azure tenemos un Free Trial de $ 200 USD por 30 días.
+- Crear tu Azure Budget con el monto que puedas gastar para evitar cobros sorpresas en tu factura al final del mes.
+- Instalar Terraform.
+- Instalar y autenticar Azure CLI, ya que el script de Terraform usa esa autenticación con Azure.
+- Instalar Databricks CLI.
+
+
+# Configuración del backend del Terraform State:
+
+El `Terraform State`, es un archivo donde Terraform guarda metadatos de qué ha desplegado y qué le falta por desplegar. Sin embargo, este archivo contiene datos sensibles de la infrastructure por lo que jamás deberías subirlo a GitHub y si lo llegases a perder debes hacer procesos adicionales para recrearlo.
+
+De igual forma, cuando trabajas en equipo, para que las otras personas puedan interactuar con esa configuración de Terraform deben poder acceder a ese archivo. Por lo que debe estar en un lugar seguro y compartido.
+
+Hashicorp (quienes mentienen Terraform) tienen su servicio de storage para este archivo, otras opciones son almacenadores de objetos como S3 (AWS), GCS (Google), Storage Account (Azure).
+
+En este caso, uso Azure Storage account y a continuación el archivo `backend.hcl.example` del que debes crear un copia y guardar tus valores en `backend.hcl`:
+
+```Terraform
+storage_account_name = "<storage-account>"
+container_name       = "<container>"
+key                  = "file.tfstate" # <1>
+use_azuread_auth     = true           # <2>
+```
+1. Crea un Terraform state con el nombre que pongas acá.
+2. Usa la autenticación de Azure CLI, así no es necesario ingresar contraseñas o usar tokens.
+
+Una vez creado vamos a inicializar el backend de Terraform, instalará los providers necesarios y si hay algo desplegado los recuperará.
+```Bash
+terraform init -backend-config backend.hcl
+```
+
+# IaC en main.tf
+
+El archivo `main.tf` es donde se centraliza toda la infrastructura como código (IaC), en Terraform se pueden modularizar pero decidí mantenerlo en un solo archivo por simplicidad.
+
+Vamos sección a sección, empezando por el backend. Acá puedes colocar el contenido del archivo `backend.hcl` pero para no dejarlo en el repo público decidí externizarlo:
+```Terraform
+# Set the backend
+backend "azurerm" {}
+```
+
+Seguimos con los providers, en este caso solo uso el provider de azurerm:
+```Terraform
+ required_providers {
+   azurerm = {
+     source  = "hashicorp/azurerm"
+     version = "=5.0.0"
+   }
+ }
+```
+
+En el código no creé un archivo dedicado a las variables, así que declaro un locals en su lugar:
+```Terraform
+locals {
+  managed_resource_name = "databricks-managed-resource-group" # <1>
+  location              = "eastus"                            # <2>
+}
+```
+1. Azure Databricks creará un resource group al cual no tendremos acceso, este va a ser su nombre. Si no se declarara lo va a crear con otro valor. Es importante no agregar nada a este resource group y también que éste sea creado por Azure Databricks.
+2. La locación del despliegue de todos los recursos está en esta variable.
+
+Ahora vamos con los Resource Group que será usado para alojar el Azure Databricks workspace:
+```Terraform
+# Create a resource group
+resource "azurerm_resource_group" "rg" {
+  name     = "databricks"
+  location = local.location
+}
+```
+
+El Network Watcher si no lo creamos, Azure lo hará por nosotros en otro Resource Group llamado NetworkWatcherRG. En este caso lo declaro para que al borrarlo se borre todo:
+```Terraform
+resource "azurerm_network_watcher" "nw" {
+  name = "NetworkWatcherRG"
+  location = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+}
+```
+
+Como comentaba anteriormente, Azure Databricks creará otro resource group al que no tendremos acceso. Tecnicamente debería elminarse automáticamente, en mi caso no pasaba, así que hice este pequeño script que lo elimina usando azure CLI:
+```Terraform
+resource "terraform_data" "managed_rg_cleanup" {
+  input = local.managed_resource_name
+
+  provisioner "local-exec" {
+    when       = destroy
+    command    = "az group delete -n ${self.input} --yes"
+    on_failure = continue
+  }
+}
+```
+
+En esta parte creamos en Azure Databricks workspace que usaremos, agrego anotaciones importantes:
+```Terraform
+# Create Azure Databricks Workspace
+resource "azurerm_databricks_workspace" "dw" {
+  name                = "databricks-prep"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+
+  sku = "trial"                                                     # <1>
+
+  managed_resource_group_name = local.managed_resource_name         # <2>
+
+  depends_on = [terraform_data.managed_rg_cleanup]                  # <3>
+
+  custom_parameters {
+    no_public_ip = false                                            # <4>
+  }
+}
+```
+1. Ten en cuenta que a parte de gastos de infra en Azure, Databricks cobra en DBUs (Databrick Units). Su versión `trial` te da 14 días gratis de esos gastos de DBUs. Pero no es compatible con Azure Free tier, si ese es tu caso debes usar `premium`.
+2. Con esto hacemos que el resource group manejado por Databricks tenga el nombre que definimos en locals.
+3. Agregamos como dependencia el script de borrado del resource group manejado por databricks para que se borre este primero que nuestro resource group.
+4. Con su valor en `false` hacemos que cada cluster creado en Databricks tenga acceso a internet directamente con una IP Pública, esto en un entorno empresarial podría considerarse un riesgo de seguridad. Sin embargo, al cambiarlo a `true`, creará una network que si la dejas creada por el resto del mes te cobrará $ 30 USD la uses o no además de los cargos adicionales de uso de la network.
+
+Para finalizar, cuando el script de terraform termina exitosamente imprimirá en consola el host del Azure Databricks Workspace, que también lo podrás ver desde Azure:
+```Terraform
+# Output
+output "databricks_host" {
+  value = "https://${azurerm_databricks_workspace.dw.workspace_url}"
+}
+```
+
+# DAB
+
+Declarative Asset Bundle o anteriormente llamado como Databricks Asset Bundle. Así como terraform te permite definir la infrastructura usando código, DAB te permite hacer lo mismo en Databricks.
+
+Con DAB podemos manejar Databricks desde creación de clusters hasta incluso en dónde desplegar lo que facilita la separación de entornos en dev, qa y prod a nivel de workspace. Facilitando el manejo de la infra de Databricks con un código que puedes versionar en GitHub.
+
+Para usar DAB con databricks CLI debes autenticarte primero, en este caso usaré el login sin contraseña ejecutando este comando:
+```Bash
+databricks auth login --host <databricks_host_name>
+```
+
+Podrás encontrar el valor de `<databricks_host_name>` desde la interfaz de Azure Databricks Workspace en Azure o bien ejecutando `terraform output`.
+
+Así como en Terraform, con DAB podemos crear código modularizado. Pero para mantener la simplicidad decidí mantenerlo en un solo script en el archivo `databricks.yml`.
+```yaml
+bundle:
+  name: databricks-prep
+
+variables:
+  warehouse_id:
+    description: Default Warehouse Serverless id
+    lookup:                                                 # <1>
+      warehouse: "Serverless Starter Warehouse"
+
+resources:
+  clusters:
+    single_node_cluster:
+      cluster_name: dev
+      spark_version: 18.x-scala2.13
+      node_type_id: Standard_D4pds_v6                       # <2>
+      num_workers: 0                                        # <3>
+      autotermination_minutes: 10                           # <4>
+      data_security_mode: SINGLE_USER
+      azure_attributes:                                     # <5>
+        availability: SPOT_WITH_FALLBACK_AZURE # Use on-demand as fallback
+        spot_bid_max_price: -1 # The lowest price
+      spark_conf:                                           # <6>
+        spark.databricks.cluster.profile: singleNode
+        spark.master: "local[*]"
+      custom_tags:
+        ResourceClass: SingleNode
+
+targets:                                                    # <7>
+  dev:
+    mode: development                                       # <8>
+    default: true                                           # <9>
+```
+1. Al crear un Databricks Workspace tendremos un Warehouse Serverless creado, al usar lookup podremos saber el id de este warehouse.
+2. Cada cuenta de Azure tiene límites así que no puedes levantar cualquier máquina. En Azure lo consigues como `quota` y está agrupado por región, en mi caso tenía esta máquina disponible, si no te funciona valida primero cuál puedes crear.
+3. Vamos a crear un cluster en single node, esto significa que no tendrá workers. De tal forma que el mismo nodo driver hará de worker. Muy útil para reducir costos en pipelines pequeños.
+4. Si el cluster no está siendo usado en un lapso de 10 minutos, éste se va apagar. Muy malo para usar disk caché, pero muy bueno para reducir costos.
+5. Esta configuración es para que use instancias spot, las cuales son muy inestables porque se puede borrar en cualquier momento pero son muchísimo más económicas que las instancias on-demand. Lo malo es que solo va aplicar a los nodos workers y no funcionará para los cluster Single Node 😒.
+6. Configuraciones adicionales que requiere Spark para que funcione en SingleNode.
+7. Definimos los targets, pues como solo es de prueba definiré uno solo.
+8. En modo development le agrega un prefix a los recursos basado en el nombre del usuario que ejecuta el DAB. Ejemplo, imagina que tenemos el schema `raw`, en este modo creará otro con `dev_userName_raw`.
+9. Si no especificas el target usará este por defecto, claro tenemos uno solo pero es para mantener la buena práctica.
+
+# Despedida
+
+Y bueno, espero que esto te pueda ayudar a poner en práctica los tópicos que aparecen en el examen de certificación de Databricks Data Engineer Professional y recuerda esta configuración es solo para tests no es para usar en un entorno corporativo/startup ya que se deshabilita la network para ahorrar costos.
+
+Si te ha sido de utilidad le puedes dar una estrellita al repo de GitHub [github.com/osmandi/databricks-prep](https://github.com/osmandi/databricks-prep).
+
+Saludos y te deseo mucho éxito en tu examen 💪.
+
+![](https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExdHZvM3N6YW1kZ25obWppYnZvNGozMzd4ZDVicjg3eDhxcTRjYnU1cCZlcD12MV9naWZzX3NlYXJjaCZjdD1n/KVT0i8ls6Scp5X2255/giphy.gif)
+
+💸¡Ah y recuerda crear el Azure Budget y estar vigilando el gasto! 💸 Es muy fácil gastar mucho dinero en Databricks jejeje.
+
+![](https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExOGp5bXZ3Zm9vaDJqdThkY2swbDV0b3RsZGl5M3U5MmFucTFraXFvcSZlcD12MV9naWZzX3NlYXJjaCZjdD1n/26nfp8HGGHLPGY2KQ/giphy.gif)
